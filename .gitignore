@@ -1,0 +1,63 @@
+# 密钥与登录态，永远不进仓库
+token.txt
+token.txt.bak
+token.txt.tmp
+token.txt.real
+cookies.txt
+proxy.key
+tray_status.json
+state.json
+state.json.bak
+state.json.tmp
+*.har
+credentials.dat
+credentials.dat.tmp
+.env
+.env.*
+!env.example
+
+# 运行日志
+debug.log
+debug.log.*
+*.log
+*.out.log
+refresh.lock
+
+# 调试残留
+dbg_now*.txt
+dbg_tail.txt
+x.txt
+y.txt
+z.txt
+e1.txt
+e2.txt
+e3.txt
+stat.txt
+sums.txt
+boot.log
+
+# 压测结果
+bench_*.json
+bench_daily_*_results.json
+bench_full_*.json
+stat.txt
+
+# 备份与截图
+*.bak
+*.bak_*
+*.orig
+_shot*.png
+_shot*.jpg
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# 系统
+Thumbs.db
+Desktop.ini
+.DS_Store
