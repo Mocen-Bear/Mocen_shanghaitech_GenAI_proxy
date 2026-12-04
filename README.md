@@ -66,7 +66,7 @@ python proxy.py
 2. 运行 `scripts/auto-refresh.pyw`，让它后台定时检测并刷新
 3. 运行 `scripts/install-autostart.pyw` 可设置开机自启，`disable-autostart.pyw` 取消
 
-细节见 `docs/AUTO_REFRESH.md`。
+账号密码只保存在本机，加密绑定当前 Windows 用户，换用户或换电脑都解不开。
 
 ## 其他脚本
 
@@ -106,16 +106,15 @@ python proxy.py
 
 ```
 proxy.py                 主程序：HTTP 服务、格式翻译、流处理
- tokenutil.py             token 读取与校验
- token_refresh.py         token 自动续期
- auto_login.py            SSO 自动登录
- secretstore.py           账号密码加密存储（DPAPI）
- clean_webchat_history.py 上游会话清理
+tokenutil.py             token 读取与校验
+token_refresh.py         token 自动续期
+auto_login.py            SSO 自动登录
+secretstore.py           账号密码加密存储（DPAPI）
+clean_webchat_history.py 上游会话清理
 requirements.txt         依赖
 scripts/                 便捷启动脚本
- tests/                   测试
- tools/                   压测与审计工具
- docs/                    说明文档
+tests/                   测试
+tools/                   压测与审计工具
 ```
 
 ## 免责声明
