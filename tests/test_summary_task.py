@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """摘要 / 检查点 / 压缩请求不能被当成“工具调用格式错误”。
 
-线上真实故障（10:07-10:09）：OpenCode 发来检查点更新请求，
+线上真实故障（10:07-10:09）：客户端发来检查点更新请求，
 lastUser = "Update the existing checkpoint in the conversation above into one
 consolidated summary."，同时仍然带着完整 tools 列表。
 模型输出的是包含 "<tool_call>"、'"arguments"' 字样的摘要正文，

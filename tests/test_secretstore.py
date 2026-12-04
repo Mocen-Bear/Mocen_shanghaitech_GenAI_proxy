@@ -5,7 +5,7 @@ import tempfile
 import secretstore
 
 obj = {"username": "张三", "password": "P@ssw0rd-秘密"}
-p = os.path.join(tempfile.gettempdir(), "opencode", "_ss_test.bin")
+p = os.path.join(tempfile.gettempdir(), "genai-proxy-test", "_ss_test.bin")
 os.makedirs(os.path.dirname(p), exist_ok=True)
 
 secretstore.save(p, obj)

@@ -10,7 +10,7 @@ import proxy
 
 ALLOWED = {"write", "shell", "read"}
 
-BAD = ('{"name": "write","arguments":{"path":"E:\\agents\\opencode\\_tmp_check.py",'
+BAD = ('{"name": "write","arguments":{"path":".\_tmp_check.py",'
        '"content":"import ast\n\nsrc = open("proxy.py", encoding="utf-8").read()\n'
        'ast.parse(src)\nprint(1)\n"}}')
 

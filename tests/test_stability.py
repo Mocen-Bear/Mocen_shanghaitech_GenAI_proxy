@@ -15,7 +15,7 @@ TOOLS = [{"type": "function", "function": {
 FAKE = {
     "Get-ChildItem *.py": "bench.py\nproxy.py\ntest.py",
     "Get-Content proxy.py -TotalCount 5": "import base64\nimport json\nimport os",
-    "Get-Location": "E:\\agents\\opencode\\反代genAI",
+    "Get-Location": ".\.",
     "Get-ChildItem *.md": "README.md",
     "git status": "clean",
 }

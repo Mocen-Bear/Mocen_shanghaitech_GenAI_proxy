@@ -1,4 +1,4 @@
-"""模拟 OpenCode(AI SDK) 的真实请求形状，验证代理输出是否合规"""
+"""模拟真实客户端的请求形状，验证代理输出是否合规"""
 import json
 
 import httpx
@@ -16,14 +16,14 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
 ]
 
-# 关键：OpenCode 的 user content 是数组
+# 关键：客户端的 user content 是数组
 BODY = {
     "model": "gpt-6.2-astra",
     "stream": True,
     "tools": TOOLS,
     "messages": [
         {"role": "system", "content": [{"type": "text", "text": "你是一个编程助手。优先用工具完成任务。"}]},
-        {"role": "user", "content": [{"type": "text", "text": "读一下 E:\\agents\\opencode\\反代genAI\\token.txt 的第一行是什么，用 read 工具。"}]},
+        {"role": "user", "content": [{"type": "text", "text": "读一下 .\token.txt 的第一行是什么，用 read 工具。"}]},
     ],
 }
 

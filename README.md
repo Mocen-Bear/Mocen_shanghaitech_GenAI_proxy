@@ -62,11 +62,10 @@ python proxy.py
 
 如果不想每天手动取 token：
 
-1. 运行 `scripts/set-autologin.pyw`，按提示保存账号密码（用 Windows DPAPI 加密，只有当前用户能解）
+1. 运行 `scripts/set-autologin.pyw`，按提示保存账号密码（用 Windows DPAPI 加密）
 2. 运行 `scripts/auto-refresh.pyw`，让它后台定时检测并刷新
 3. 运行 `scripts/install-autostart.pyw` 可设置开机自启，`disable-autostart.pyw` 取消
 
-账号密码只保存在本机，加密绑定当前 Windows 用户，换用户或换电脑都解不开。
 
 ## 其他脚本
 

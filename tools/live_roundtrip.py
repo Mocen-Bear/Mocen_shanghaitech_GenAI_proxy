@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""真实端点回归：普通聊天长回答 + 完整工具往返（流式，和 OpenCode 同样的用法）。
+"""真实端点回归：普通聊天长回答 + 完整工具往返（流式，和真实客户端同样的用法）。
 
 关注两件事：
   1) 答复能完整结束（有 finish_reason、有 [DONE]，不是半截就停）；
@@ -71,7 +71,7 @@ async def main():
 
     print("\n== B 工具往返（流式）")
     msgs = [{"role": "user", "content":
-             "用 run 工具列出当前目录（E:\\agents\\opencode\\反代genAI）下 .py 文件的数量，"
+             "用 run 工具列出当前目录（.\.）下 .py 文件的数量，"
              "然后只回答一个数字。必须真的执行命令，不要猜。"}]
     b1 = await stream_once(msgs, TOOLS)
     print("第1轮 finish=%s 用时=%ss calls=%d" % (

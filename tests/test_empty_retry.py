@@ -11,7 +11,7 @@ proxy.empty_backoff = lambda attempt: 0.0
 
 # ---------- 1) DSML 解析 ----------
 dsml = ('<tool_call>{"name": "read">\n'
-        '<parameter name="path">E:\\agents\\x.py</parameter>\n'
+        '<parameter name="path">C:\\tmp\\x.py</parameter>\n'
         '<parameter name="offset" string="false">12</parameter>\n'
         '</invoke>\n</calls>')
 print("DSML:", proxy.parse_tool_calls(dsml, {"read"}))
@@ -20,7 +20,7 @@ std = '<tool_call>{"name": "read", "arguments": {"path": "a.py"}}</tool_call>'
 print("STD :", proxy.parse_tool_calls(std, {"read"}))
 
 # 模型最常见的错误：Windows 路径只写一个反斜杠，严格 JSON 会报 Invalid \escape
-one_bs = r'<tool_call>{"name": "read", "arguments": {"path": "E:\agents\opencode\x.py"}}</tool_call>'
+one_bs = r'<tool_call>{"name": "read", "arguments": {"path": "C:\\tmp\\x.py"}}</tool_call>'
 print("单反斜杠:", proxy.parse_tool_calls(one_bs, {"read"}))
 
 # 合法的 \\ 不能被二次转义

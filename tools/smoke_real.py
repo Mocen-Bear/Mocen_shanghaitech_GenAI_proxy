@@ -81,7 +81,7 @@ def main():
 
         print("\n[1] 工具调用")
         st, data, dt = ask(c, [{"role": "user",
-                                "content": "用 read 工具读 E:/agents/opencode/反代genAI/proxy.py 的前 20 行"}], TOOLS)
+                                "content": "用 read 工具读 ./proxy.py 的前 20 行"}], TOOLS)
         m = first_choice(data)
         calls = m.get("tool_calls") or []
         check("HTTP 200", st == 200, st)
@@ -96,7 +96,7 @@ def main():
 
         call = calls[0]
         print("\n[2] 回传工具结果后继续推进")
-        msgs = [{"role": "user", "content": "用 read 工具读 E:/agents/opencode/反代genAI/proxy.py 的前 20 行"},
+        msgs = [{"role": "user", "content": "用 read 工具读 ./proxy.py 的前 20 行"},
                 {"role": "assistant", "content": None,
                  "tool_calls": [{"id": call["id"], "type": "function",
                                  "function": {"name": call["function"]["name"],

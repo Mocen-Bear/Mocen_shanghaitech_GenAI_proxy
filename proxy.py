@@ -249,7 +249,7 @@ STATS = {"requests": 0, "errors": 0, "emptyRetries": 0, "autoContinues": 0,
          "upstreamActive": 0,
          "lastSuccess": None, "startedAt": time.strftime("%Y-%m-%d %H:%M:%S")}
 
-# 同时打上游的请求数上限：防止 OpenCode 的子 agent/多会话把学校接口打到限流
+# 同时打上游的请求数上限：避免多会话并发把学校接口打到限流
 UPSTREAM_LIMIT = asyncio.Semaphore(int(os.environ.get("MAX_UPSTREAM_CONCURRENCY", "4")))
 
 # 每个占用名额的请求都登记开始时间。客户端强断时任务会被取消，
@@ -340,9 +340,9 @@ def current_key():
 
 
 def _is_local(request: Request):
-    """本机访问免 Key（OpenCode 就在本机）；其他电脑必须带 Key。
+    """本机访问免 Key；其他电脑必须带 Key。
 
-    这样加鉴权不会把正在运行的本机 OpenCode 弄断，同时堵住局域网白嫖。
+    这样加鉴权不会把本机正在运行的客户端弄断，同时堵住局域网白嫖。
     """
     host = (request.client.host or "") if request.client else ""
     return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost")
@@ -378,7 +378,7 @@ def dbg(tag, obj):
 
 
 def norm_content(c):
-    """OpenCode/AI SDK 可能发 [{type:'text',text:'...'}] 这种数组，学校接口只认字符串"""
+    """客户端可能发 [{type:'text',text:'...'}] 这种数组，学校接口只认字符串"""
     if isinstance(c, str):
         return c
     if isinstance(c, list):
@@ -1628,7 +1628,7 @@ _SUMMARY_TASK_MARKERS = (
 def is_summary_task(messages) -> bool:
     """这次请求是不是“摘要 / 检查点 / 压缩”？
 
-    OpenCode 的检查点请求会把整段对话（天然包含大量 <tool_call> 文本）当材料，
+    客户端的检查点请求会把整段对话（天然包含大量 <tool_call> 文本）当材料，
     让模型产出摘要。它仍然会传完整的 tools 列表。
     以前这类请求被当成普通的工具请求：模型复述出来的摘要里只要出现
     <tool_call> 或 "arguments"，就被判成“工具调用格式错误”，
@@ -1663,7 +1663,7 @@ def is_summary_task(messages) -> bool:
 
 
 # --- “只说不做 / 中途停住”的判定 -------------------------------------------
-# 客户端（OpenCode）的铁律：助手只要返回纯文本、没有 tool_calls，就被当成“本轮结束”。
+# 通用约定：助手只要返回纯文本、没有 tool_calls，就被当成“本轮结束”。
 # 所以模型一旦把“我要做什么/我做到了哪一步”写成普通文字，任务就当场停住。
 # 这里的原则是：宁可多问一句“继续”，也绝不悄悄停住；但用强信号把误判压到最低。
 
@@ -2593,7 +2593,7 @@ DSML_PARAM_RE = re.compile(r"<parameter\s+name=\"([^\"]+)\"([^>]*)>(.*?)</parame
 
 
 def parse_dsml_calls(text: str, allowed=None):
-    """解析 DeepSeek 偶尔吐出的 DSML 风格调用（不是我们要求的 JSON）：
+    """解析模型偶尔吐出的 DSML 风格调用（不是我们要求的 JSON）：
 
         <tool_call>{"name": "read">
         <parameter name="path">E:\\a\\b.py</parameter>
@@ -3700,7 +3700,7 @@ if __name__ == "__main__":
         print("token:", token_state())
     print("提示：token.txt 改动后自动生效，无需重启代理")
 
-    # 优先双栈监听：OpenCode(Bun) 连 127.0.0.1 时可能落到 IPv6。
+    # 优先双栈监听：某些客户端连 127.0.0.1 时可能落到 IPv6。
     # 某些系统禁用了 IPv6，要能退化为纯 IPv4，否则整个代理起不来。
     sock = None
     try:
@@ -3722,7 +3722,7 @@ if __name__ == "__main__":
 
     # access_log 关掉：每个请求一行会无限长，请求详情已经在 debug.log 里。
     # timeout_keep_alive 调大：默认 5 秒就关空闲连接，客户端复用到正被关闭的连接
-    # 时会偶发 ECONNRESET（Bun/OpenCode 上表现为“连接被意外关闭”）。
+    # 时会偶发 ECONNRESET（客户端上表现为“连接被意外关闭”）。
     server = uvicorn.Server(uvicorn.Config(app, access_log=False,
                                           timeout_keep_alive=75))
     app.state.server = server

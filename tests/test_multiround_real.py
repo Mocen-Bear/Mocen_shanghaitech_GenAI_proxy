@@ -36,9 +36,9 @@ TOOLS = [{
 }]
 
 FILES = {
-    "E:/agents/opencode/反代genAI/proxy.py": "VERSION = '2026-12-01.17'\n...\n",
-    "E:/agents/opencode/反代genAI/auto_login.py": "def sso_login():\n    ...\n",
-    "E:/agents/opencode/反代genAI/token_refresh.py": "def sso_alive():\n    ...\n",
+    "./proxy.py": "VERSION = '2026-12-01.17'\n...\n",
+    "./auto_login.py": "def sso_login():\n    ...\n",
+    "./token_refresh.py": "def sso_alive():\n    ...\n",
 }
 
 FAILS = []
