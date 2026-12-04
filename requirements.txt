@@ -1,0 +1,12 @@
+# 运行依赖
+# 安装：pip install -r requirements.txt
+# 浏览器内核另外装一次：python -m playwright install chromium
+
+fastapi
+uvicorn
+httpx
+
+# 凭证自动续期
+playwright
+pystray
+pillow
