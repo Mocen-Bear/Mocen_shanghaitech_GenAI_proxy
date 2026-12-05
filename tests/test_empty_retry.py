@@ -6,6 +6,10 @@ import httpx
 
 import proxy
 
+# 用有效假 token，避免离线测试因为没有 token.txt 被鉴权逻辑拦成 401
+proxy.TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.x"
+proxy.load_token = lambda force=False: proxy.TOKEN
+
 # 测试里不要真的等退避
 proxy.empty_backoff = lambda attempt: 0.0
 
@@ -81,13 +85,16 @@ def tool_reply_tool(name, args_json):
 async def post(body, fake):
     old = proxy.upstream_stream
     proxy.upstream_stream = fake
+    old_key_file = proxy.KEY_FILE
+    proxy.KEY_FILE = "_no_such_key_file_"
     try:
-        transport = httpx.ASGITransport(app=proxy.app)
+        transport = httpx.ASGITransport(app=proxy.app, client=("127.0.0.1", 0))
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.post("/v1/chat/completions", json=body)
             return r
     finally:
         proxy.upstream_stream = old
+        proxy.KEY_FILE = old_key_file
 
 
 def check(name, cond, detail=""):

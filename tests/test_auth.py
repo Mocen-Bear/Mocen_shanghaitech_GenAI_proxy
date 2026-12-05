@@ -7,6 +7,10 @@ import proxy
 
 
 async def main():
+    # 离线自测：固定用一份临时 key，避免本机没有 proxy.key 时鉴权被整段跳过
+    proxy.KEY_FILE = "_test_auth_key_"
+    with open(proxy.KEY_FILE, "w", encoding="utf-8") as f:
+        f.write("test-key-123456")
     key = proxy.current_key()
     print("proxy.key 已加载:", bool(key), "长度", len(key))
 
@@ -35,3 +39,8 @@ async def main():
 
 
 asyncio.run(main())
+import os as _os
+try:
+    _os.remove(proxy.KEY_FILE)
+except OSError:
+    pass

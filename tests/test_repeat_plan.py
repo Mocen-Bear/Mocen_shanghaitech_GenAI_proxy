@@ -13,6 +13,10 @@ import httpx
 
 import proxy
 
+# 离线测试用假 token，避免缺 token.txt 时被鉴权逻辑拦成 401
+proxy.TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.x"
+proxy.load_token = lambda force=False: proxy.TOKEN
+
 REPEAT = "我改用更稳的方式：直接读文件。"
 CONCLUSION = "结论：已经查完，问题出在历史全量重发，改成只发最近若干条即可。"
 

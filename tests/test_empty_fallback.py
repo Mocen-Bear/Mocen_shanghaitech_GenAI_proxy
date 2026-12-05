@@ -11,6 +11,10 @@ import httpx
 
 import proxy
 
+# 离线测试用假 token，避免缺 token.txt 时被鉴权逻辑拦成 401
+proxy.TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.x"
+proxy.load_token = lambda force=False: proxy.TOKEN
+
 TOOLS = [{"type": "function", "function": {
     "name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]
 

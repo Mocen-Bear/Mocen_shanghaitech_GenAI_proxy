@@ -6,7 +6,8 @@ import importlib.util
 import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-spec = importlib.util.spec_from_file_location("proxy_real", os.path.join(HERE, "proxy.py"))
+PARENT = os.path.dirname(HERE)
+spec = importlib.util.spec_from_file_location("proxy_real", os.path.join(PARENT, "proxy.py"))
 proxy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(proxy)
 
