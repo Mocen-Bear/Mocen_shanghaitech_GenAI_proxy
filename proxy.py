@@ -393,6 +393,51 @@ def norm_content(c):
     return "" if c is None else str(c)
 
 
+def extract_images(msgs):
+    """从 chat messages 里把图片抽出来，返回 (纯文本消息列表, 图片DataURL列表)。
+
+    学校上游用独立的 imageUrls 字段接收图片，不懂 OpenAI 的 image_url 内容段，
+    所以这里先把图片从 content 数组里抽走，消息本体只留文字。"""
+    urls = []
+    out = []
+    for m in msgs or []:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if not isinstance(content, list):
+            out.append(m)
+            continue
+        texts = []
+        for seg in content:
+            if isinstance(seg, str):
+                texts.append(seg)
+                continue
+            if not isinstance(seg, dict):
+                continue
+            typ = seg.get("type")
+            if typ in ("image_url", "input_image", "image"):
+                url = None
+                iu = seg.get("image_url")
+                if isinstance(iu, dict):
+                    url = iu.get("url")
+                elif isinstance(iu, str):
+                    url = iu
+                if not url:
+                    url = seg.get("url") or seg.get("image") or seg.get("data")
+                if isinstance(url, str) and url:
+                    # 裸 base64（没有 data: 前缀）补成 DataURL
+                    if not url.startswith("data:image") and not url.startswith("http"):
+                        url = "data:image/png;base64," + url
+                    urls.append(url)
+                continue
+            if typ == "text" or "text" in seg:
+                texts.append(str(seg.get("text", "")))
+        nm = dict(m)
+        nm["content"] = "".join(texts)
+        out.append(nm)
+    return out, urls
+
+
 # ---------------------------------------------------------------- 基础工具
 _TOKEN_MTIME = 0.0
 
@@ -821,6 +866,7 @@ def build_payload(body: dict, messages: list, extra_prompt: str = "", budget: in
     cid, ai_type, root = resolve(body.get("model", ""))
     if not isinstance(messages, (list, tuple)):
         messages = []
+    messages, image_urls = extract_images(list(messages))
     msgs = trim_messages(sanitize_messages(messages), budget)
     # 有些客户端把 system 放在顶层
     if body.get("system"):
@@ -857,8 +903,8 @@ def build_payload(body: dict, messages: list, extra_prompt: str = "", budget: in
         "aiSecType": "1",
         "chatGroupId": group_id,
         "promptTokens": 0,
-        "imageUrl": "",
-        "imageUrls": [],
+        "imageUrl": image_urls[0] if image_urls else "",
+        "imageUrls": image_urls,
         "width": "",
         "height": "",
         "rootAiType": root,
