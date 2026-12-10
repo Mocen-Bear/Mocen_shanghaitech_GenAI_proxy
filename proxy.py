@@ -3734,6 +3734,420 @@ async def _chat_impl(request: Request):
     })
 
 
+# ---------------------------------------------------------------------------
+# OpenAI **Responses API** 兼容层（供 Codex CLI 等只支持 responses 协议的客户端使用）
+# 实现思路：把 responses 请求翻译成内部 chat 请求，复用 _chat_impl 的完整
+# 容错/续写/工具修复逻辑，再把结果翻译回 responses 的 JSON 或 SSE 事件。
+# ---------------------------------------------------------------------------
+
+
+def _resp_id(prefix: str = "resp_") -> str:
+    return prefix + gid().replace("-", "")[:24]
+
+
+def _flatten_responses_input(inp):
+    """把 responses 的 input（字符串 / 消息数组 / input_text 段）拍平成 chat messages。"""
+    msgs = []
+    if isinstance(inp, str):
+        return [{"role": "user", "content": inp}]
+    if not isinstance(inp, (list, tuple)):
+        return msgs
+    for item in inp:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role") or "user"
+        if role == "developer":
+            role = "system"
+        if "type" in item and item.get("type") not in ("message", None):
+            typ = item.get("type")
+            if typ == "function_call_output":
+                out = item.get("output")
+                if not isinstance(out, str):
+                    try:
+                        out = json.dumps(out, ensure_ascii=False)
+                    except Exception:
+                        out = str(out)
+                msgs.append({"role": "tool", "tool_call_id": item.get("call_id") or "",
+                             "content": out})
+                continue
+            if typ == "function_call":
+                msgs.append({"role": "assistant", "content": "", "tool_calls": [{
+                    "id": item.get("call_id") or "", "type": "function",
+                    "function": {"name": item.get("name") or "",
+                                 "arguments": item.get("arguments") or "{}"}}]})
+                continue
+            if typ == "reasoning":
+                continue
+        content = item.get("content")
+        if isinstance(content, list):
+            parts = []
+            for seg in content:
+                if isinstance(seg, str):
+                    parts.append(seg)
+                elif isinstance(seg, dict):
+                    txt = seg.get("text") or seg.get("input_text") or seg.get("output_text")
+                    if txt:
+                        parts.append(txt)
+            content = "".join(parts)
+        msgs.append({"role": role, "content": content if content is not None else ""})
+    return msgs
+
+
+def _responses_tools_to_chat(tools):
+    """responses 的扁平工具定义 -> chat 的 {"type":"function","function":{...}} 结构。"""
+    out = []
+    if not isinstance(tools, (list, tuple)):
+        return out
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        if t.get("type") and t.get("type") != "function":
+            continue
+        if isinstance(t.get("function"), dict):
+            out.append({"type": "function", "function": t["function"]})
+            continue
+        name = t.get("name")
+        if not name:
+            continue
+        fn = {"name": name}
+        if t.get("description"):
+            fn["description"] = t["description"]
+        fn["parameters"] = t.get("parameters") or {"type": "object", "properties": {}}
+        out.append({"type": "function", "function": fn})
+    return out
+
+
+def _responses_request_to_chat(body: dict):
+    """responses 请求体 -> chat 请求体。"""
+    msgs = []
+    instructions = body.get("instructions")
+    if isinstance(instructions, str) and instructions.strip():
+        msgs.append({"role": "system", "content": instructions})
+    msgs.extend(_flatten_responses_input(body.get("input")))
+    chat = {"model": body.get("model") or MODELS[0], "messages": msgs,
+            "stream": bool(body.get("stream", False))}
+    for src, dst in (("max_output_tokens", "max_tokens"), ("temperature", "temperature"),
+                     ("top_p", "top_p")):
+        if body.get(src) is not None:
+            chat[dst] = body[src]
+    tools = _responses_tools_to_chat(body.get("tools"))
+    if tools:
+        chat["tools"] = tools
+        tc = body.get("tool_choice")
+        if tc in ("auto", "none", "required") or isinstance(tc, dict):
+            chat["tool_choice"] = tc
+        if body.get("parallel_tool_calls") is not None:
+            chat["parallel_tool_calls"] = bool(body["parallel_tool_calls"])
+    if not msgs:
+        msgs.append({"role": "user", "content": ""})
+        chat["messages"] = msgs
+    return chat
+
+
+def _usage_to_responses(u):
+    if not isinstance(u, dict):
+        return None
+    it = u.get("prompt_tokens") or u.get("input_tokens") or 0
+    ot = u.get("completion_tokens") or u.get("output_tokens") or 0
+    return {"input_tokens": it, "output_tokens": ot,
+            "total_tokens": u.get("total_tokens") or (it + ot),
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0}}
+
+
+def _text_to_output_item(text: str):
+    return {"type": "message", "id": _resp_id("msg_"), "status": "completed",
+            "role": "assistant", "content": [{"type": "output_text", "text": text,
+                                                "annotations": []}]}
+
+
+def _toolcalls_to_output_items(calls):
+    items = []
+    for c in calls or []:
+        fn = c.get("function") or {}
+        items.append({"type": "function_call", "id": _resp_id("fc_"),
+                      "call_id": c.get("id") or _resp_id("call_"),
+                      "name": fn.get("name") or "",
+                      "arguments": fn.get("arguments") or "{}", "status": "completed"})
+    return items
+
+
+def _responses_payload(text, tool_calls, model_name, usage, rid):
+    items = []
+    if text:
+        items.append(_text_to_output_item(text))
+    items.extend(_toolcalls_to_output_items(tool_calls))
+    has_tools = bool(tool_calls)
+    return {"id": rid, "object": "response", "created_at": int(time.time()),
+            "status": "completed", "model": model_name, "output": items,
+            "output_text": text or "", "parallel_tool_calls": True,
+            "tool_choice": "auto", "tools": [],
+            "usage": _usage_to_responses(usage),
+            "error": None, "incomplete_details": None,
+            "instructions": None, "metadata": {},
+            "temperature": None, "top_p": None, "max_output_tokens": None,
+            "previous_response_id": None,
+            "reasoning": {"effort": None, "summary": None}}
+
+
+def _sse_resp_event(obj):
+    return ("event: " + obj.get("type", "message") + "\ndata: " +
+            json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
+
+
+@app.post("/v1/responses")
+async def responses(request: Request):
+    """Responses API 入口：翻译成 chat 请求，复用 _chat_impl，再把结果翻译回来。"""
+    if not auth_ok(request):
+        return unauthorized()
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": {"message": "请求体不是合法 JSON",
+                                        "type": "invalid_request_error"}}, status_code=400)
+    if not isinstance(body, dict):
+        body = {}
+    chat_body = _responses_request_to_chat(body)
+    want_stream = bool(body.get("stream", False))
+    model_name = chat_body.get("model") or MODELS[0]
+    rid = _resp_id()
+
+    chat_req = Request(request.scope, request.receive)
+
+    async def _fake_json():
+        return chat_body
+
+    chat_req.json = _fake_json  # type: ignore[assignment]
+    inner = await _chat_impl(chat_req)
+    if isinstance(inner, dict):
+        inner = JSONResponse(inner)
+
+    # ---- 非流式 ----
+    if not want_stream:
+        raw = getattr(inner, "body", b"") or b""
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return inner
+        if isinstance(data, dict) and data.get("error"):
+            return JSONResponse({"error": {"message": str(
+                (data.get("error") or {}).get("message") or data["error"]),
+                "type": "upstream_error"}}, status_code=getattr(inner, "status_code", 500))
+        try:
+            ch = (data.get("choices") or [{}])[0].get("message") or {}
+        except Exception:
+            ch = {}
+        text = ch.get("content") or ""
+        if isinstance(text, list):
+            text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
+        return JSONResponse(_responses_payload(text, ch.get("tool_calls"),
+                                               model_name, data.get("usage"), rid))
+
+    # ---- 流式 ----
+    status_code = getattr(inner, "status_code", 200)
+    if status_code >= 400:
+        return inner
+    inner_iter = getattr(inner, "body_iterator", None)
+
+    async def gen():
+        seq = 0
+
+        def ev(obj):
+            nonlocal seq
+            obj = dict(obj)
+            obj["sequence_number"] = seq
+            seq += 1
+            return _sse_resp_event(obj)
+
+        created = int(time.time())
+        base_resp = {"id": rid, "object": "response", "created_at": created,
+                     "status": "in_progress", "model": model_name,
+                     "output": [], "parallel_tool_calls": True,
+                     "tool_choice": "auto", "tools": [], "error": None,
+                     "incomplete_details": None, "instructions": None,
+                     "metadata": {}, "temperature": None, "top_p": None,
+                     "max_output_tokens": None, "previous_response_id": None,
+                     "reasoning": {"effort": None, "summary": None}}
+        yield ev({"type": "response.created", "response": base_resp})
+        yield ev({"type": "response.in_progress", "response": base_resp})
+
+        text_parts = []
+        item_added = False
+        msg_id = _resp_id("msg_")
+        tools_by_index = {}
+        usage = {}
+        errored = None
+
+        def _safe_ev(obj):
+            try:
+                return ev(obj)
+            except Exception:
+                return b""
+
+        try:
+            if inner_iter is not None:
+                async for chunk in inner_iter:
+                    if isinstance(chunk, (bytes, bytearray)):
+                        chunk = chunk.decode("utf-8", "ignore")
+                    for line in str(chunk).splitlines():
+                        line = line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if not payload or payload == "[DONE]":
+                            continue
+                        try:
+                            obj = json.loads(payload)
+                        except Exception:
+                            continue
+                        if isinstance(obj, dict) and obj.get("error"):
+                            errored = (obj.get("error") or {}).get("message") or str(obj["error"])
+                            break
+                        if obj.get("usage"):
+                            usage = obj["usage"]
+                        try:
+                            choice = (obj.get("choices") or [{}])[0]
+                        except Exception:
+                            continue
+                        delta = choice.get("delta") or {}
+                        piece = delta_text(delta)
+                        if piece:
+                            if not item_added:
+                                item_added = True
+                                yield _safe_ev({"type": "response.output_item.added",
+                                                "output_index": 0,
+                                                "item": {"type": "message", "id": msg_id,
+                                                         "status": "in_progress",
+                                                         "role": "assistant",
+                                                         "content": []}})
+                            text_parts.append(piece)
+                            yield _safe_ev({"type": "response.output_text.delta",
+                                            "item_id": msg_id, "output_index": 0,
+                                            "content_index": 0, "delta": piece})
+                        for tc in (delta.get("tool_calls") or []):
+                            idx = tc.get("index", 0)
+                            slot = tools_by_index.setdefault(idx, {"id": "", "name": "",
+                                                                   "arguments": ""})
+                            if tc.get("id"):
+                                slot["id"] = tc["id"]
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                slot["name"] += fn["name"]
+                            if fn.get("arguments"):
+                                slot["arguments"] += fn["arguments"]
+            else:
+                raw = getattr(inner, "body", b"") or b""
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    data = {}
+                if isinstance(data, dict) and data.get("error"):
+                    errored = (data.get("error") or {}).get("message") or str(data["error"])
+                else:
+                    ch = (data.get("choices") or [{}])[0].get("message") or {}
+                    text = ch.get("content") or ""
+                    if isinstance(text, list):
+                        text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
+                    if text:
+                        if not item_added:
+                            item_added = True
+                            yield _safe_ev({"type": "response.output_item.added",
+                                            "output_index": 0,
+                                            "item": {"type": "message", "id": msg_id,
+                                                     "status": "in_progress",
+                                                     "role": "assistant", "content": []}})
+                        text_parts.append(text)
+                        yield _safe_ev({"type": "response.output_text.delta",
+                                        "item_id": msg_id, "output_index": 0,
+                                        "content_index": 0, "delta": text})
+                    for i, c in enumerate(ch.get("tool_calls") or []):
+                        fn = c.get("function") or {}
+                        tools_by_index[i] = {"id": c.get("id") or _resp_id("call_"),
+                                             "name": fn.get("name") or "",
+                                             "arguments": fn.get("arguments") or "{}"}
+                    usage = data.get("usage") or {}
+        except Exception as exc:  # noqa: BLE001
+            dbg("RESPONSES-STREAM-ERR", str(exc)[:200])
+            errored = str(exc)
+
+        full_text = "".join(text_parts)
+        if errored:
+            yield _safe_ev({"type": "response.failed", "response": dict(
+                base_resp, status="failed", error={"message": errored, "code": "upstream_error"})})
+            return
+
+        if item_added:
+            yield _safe_ev({"type": "response.output_text.done",
+                            "item_id": msg_id, "output_index": 0,
+                            "content_index": 0, "text": full_text})
+            yield _safe_ev({"type": "response.output_item.done", "output_index": 0,
+                            "item": {"type": "message", "id": msg_id,
+                                     "status": "completed", "role": "assistant",
+                                     "content": [{"type": "output_text", "text": full_text,
+                                                   "annotations": []}]}})
+
+        out_items = []
+        if item_added:
+            out_items.append({"type": "message", "id": msg_id, "status": "completed",
+                              "role": "assistant",
+                              "content": [{"type": "output_text", "text": full_text,
+                                            "annotations": []}]})
+        for idx in sorted(tools_by_index):
+            s = tools_by_index[idx]
+            item = {"type": "function_call", "id": _resp_id("fc_"),
+                    "call_id": s["id"] or _resp_id("call_"),
+                    "name": s["name"], "arguments": s["arguments"] or "{}",
+                    "status": "completed"}
+            out_items.append(item)
+            yield _safe_ev({"type": "response.output_item.done",
+                            "output_index": len(out_items) - 1, "item": item})
+
+        final_resp = dict(base_resp, status="completed", output=out_items,
+                          output_text=full_text, usage=_usage_to_responses(usage))
+        yield _safe_ev({"type": "response.completed", "response": final_resp})
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+if __name__ == "__main__":
+    import socket
+
+    import uvicorn
+
+    port = int(os.environ.get("PORT", "8787"))
+    if not load_token():
+        print("!! 没有找到 token：请把 JWT 写进 token.txt，或设置 GENAI_TOKEN")
+    else:
+        print("token:", token_state())
+    print("提示：token.txt 改动后自动生效，无需重启代理")
+
+    # 优先双栈监听：OpenCode(Bun) 连 127.0.0.1 时可能落到 IPv6。
+    # 某些系统禁用了 IPv6，要能退化为纯 IPv4，否则整个代理起不来。
+    sock = None
+    try:
+        s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        s6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        s6.bind(("::", port))
+        s6.setblocking(False)
+        sock = s6
+        print(f"listening on [::]:{port}  (IPv4 + IPv6)")
+    except OSError as ex:
+        print(f"IPv6 双栈监听失败（{ex}），退化为 IPv4 0.0.0.0:{port}")
+        s4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s4.bind(("0.0.0.0", port))
+        s4.setblocking(False)
+        sock = s4
+        print(f"listening on 0.0.0.0:{port}  (IPv4)")
+
+    # access_log 关掉：每个请求一行会无限长，请求详情已经在 debug.log 里。
+    # timeout_keep_alive 调大：默认 5 秒就关空闲连接，客户端复用到正被关闭的连接
+    # 时会偶发 ECONNRESET（Bun/OpenCode 上表现为“连接被意外关闭”）。
+    server = uvicorn.Server(uvicorn.Config(app, access_log=False,
+                                          timeout_keep_alive=75))
+    app.state.server = server
+    server.run(sockets=[sock])
 if __name__ == "__main__":
     import socket
 
