@@ -15,6 +15,8 @@
 - 把 `/v1/chat/completions` 的请求翻译成学校接口的格式，再把流翻译回去
 - 支持流式与非流式输出
 - 支持工具调用（把工具清单写进提示词，再把结果解析成标准 `tool_calls`）
+- 支持图片输入：客户端按 OpenAI `image_url` 格式发图，代理会把图片抽出来，透传到上游的 `imageUrls` 字段
+- 另外提供 `/v1/responses` 兼容层，供只支持 Responses 协议的工具（例如 Codex CLI）使用
 - token 过期后自动续期（可选）
 - 自动清理上游会话记录（可选）
 
@@ -57,6 +59,27 @@ python proxy.py
 - Base URL：`http://127.0.0.1:8787/v1`
 - API Key：随便填，比如 `sk-xxx`
 - 模型名：从 `proxy.py` 的 `MODELS` 里选一个，比如 `DeepSeek-V4.1-Flash`
+
+## 多模态输入（图片）
+
+客户端按 OpenAI 的 `image_url` 格式发图即可，代理会把图片从 `content` 数组里抽出来，转成 DataURL 放进上游请求的 `imageUrls` 字段，消息本身只保留文字。
+
+```bash
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen-3.8",
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "这张图里写了什么？"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64>"}}
+      ]
+    }]
+  }'
+```
+
+`image_url` 里也接受 http(s) 图片地址；传裸 base64（不带 `data:` 前缀）时，代理会按 PNG 自动补全。
 
 ## 可选：自动续期与自动登录
 
