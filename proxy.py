@@ -68,7 +68,7 @@ DEFAULT_MAX_TOKEN = 32768
 # 键与学校网页下拉里显示的名字保持一致（2026-11-30 用 /htk/ai/aiModel/list 核过）
 MODELS = {
     "GPT-6.2-Sol":         ("GPT-6.2-Sol",   "azure"),
-    "GPT-6.2-Astra":       ("GPT-6.2-Astra", "azure"),
+    "GPT-6.3-Astra":       ("GPT-6.3-Astra", "azure"),
     "GPT-6.1-Terra":       ("GPT-6.1-Terra", "azure"),
     "GPT-6-Luna":          ("GPT-6-Luna",    "azure"),
     "Kimi-K3.1-Pro":       ("Kimi-k3",       "xinference"),
@@ -79,7 +79,10 @@ MODELS = {
 # 兼容旧名字 / 常见 OpenAI 模型名
 ALIAS = {
     "gpt-6.2-sol": "GPT-6.2-Sol",
-    "gpt-6.2-astra": "GPT-6.2-Astra",
+    "gpt-6.3-astra": "GPT-6.3-Astra",
+    # 上游已下线 GPT-6.2-Astra，旧名直接指向 6.3，避免老客户端突然不可用
+    "GPT-6.2-Astra": "GPT-6.3-Astra",
+    "gpt-6.2-astra": "GPT-6.3-Astra",
     "gpt-6.1-terra": "GPT-6.1-Terra",
     "gpt-6-luna": "GPT-6-Luna",
     "kimi": "Kimi-K3.1-Pro",
@@ -88,15 +91,90 @@ ALIAS = {
     "deepseek-pro": "DeepSeek-V4.1-Flash",
     "gpt-4o": "GPT-6.2-Sol",
     "gpt-4o-mini": "GPT-6-Luna",
-    "gpt-4.1": "GPT-6.2-Astra",
-    "o3": "GPT-6.2-Astra",
+    "gpt-4.1": "GPT-6.3-Astra",
+    "o3": "GPT-6.3-Astra",
     "claude-3-5-sonnet": "GLM-5.3-Flash",
     "deepseek-chat": "DeepSeek-V4.1-Flash",
     "qwen-max": "Qwen-3.8",
 }
 
 app = FastAPI()
-client = httpx.AsyncClient(timeout=httpx.Timeout(240.0, connect=15.0))
+
+# 上游连接的池子大小显式写出来，出问题时能算清“到底占满了没有”。
+CLIENT_LIMITS = httpx.Limits(max_connections=40, max_keepalive_connections=10,
+                             keepalive_expiry=20.0)
+
+
+def _new_client():
+    # trust_env=False：绝不要让系统代理（Clash/WinINET 的 127.0.0.1:7897）插手。
+    # 2026-12-18 21:38 现场：计划任务拉起的代理进程没有 NO_PROXY，
+    # httpx 自动读到了注册表里的系统代理，而那条链路连校内域名会
+    # TLS 握手直接 EOF（ConnectError: 空消息），所有会话齐刷刷失败；
+    # 从终端拉起的进程因为有 NO_PROXY 才没踩到。学校上游是内网 10.x，只能直连。
+    return httpx.AsyncClient(timeout=httpx.Timeout(240.0, connect=15.0),
+                             limits=CLIENT_LIMITS, trust_env=False)
+
+
+client = _new_client()
+# 连续多少次“池子满了”才重建 client。1 次不重建：上游偶发慢不该打断正在跑的长流。
+_POOL_STRIKES = [0]
+# 连续多少次“连接层失败”（ConnectError / ClosedResourceError）才重建 client。
+# 2026-12-17 现场：进程内的 client 坏掉后，一条请求重试 5 次全是 ConnectError，
+# 之后一小时所有会话都连不上，只有重启进程才好 —— 这类坏状态必须自愈。
+_CONNECT_FAILS = [0]
+_CONNECT_RESET_TS = [0.0]
+CONNECT_RESET_GAP = 30.0     # 两次自愈重建之间至少隔 30s，防止网络整体中断时反复重建
+
+
+def pool_stats():
+    """当前连接池占用（读 httpcore 内部结构，读不到就返回空，绝不影响请求）。"""
+    try:
+        conns = list(client._transport._pool.connections)
+        return {
+            "open": len(conns),
+            "idle": sum(1 for c in conns
+                        if getattr(c, "is_available", lambda: False)()),
+            "limit": CLIENT_LIMITS.max_connections,
+        }
+    except Exception:
+        return {}
+
+
+async def _close_later(old, delay: float = 20.0):
+    """延迟关闭被替换掉的旧 client。
+
+    立刻关会把“还在用旧 client 收流的请求”打成 ClosedResourceError
+    （用户看到的“连接上游失败：ClosedResourceError”，2026-12-17 现场）。
+    旧池子已经坏了，多留 20 秒不影响新请求，却能让正在收尾的流正常结束。
+    """
+    try:
+        await asyncio.sleep(delay)
+    except BaseException:
+        pass
+    try:
+        await asyncio.wait_for(old.aclose(), timeout=10)
+    except BaseException:
+        pass
+
+
+async def reset_client(reason=""):
+    """换一个新的 httpx client，把泄漏掉的连接一起扔掉。
+
+    连接池被占满后，旧 client 上的所有请求都在等一个永远不回来的连接；
+    只有换掉它才能恢复服务（现场验证过：重启进程立刻好，说明上游没问题）。
+    旧 client 交给 _close_later 延迟关闭，避免误伤还在收流的请求。
+    """
+    global client
+    old = client
+    client = _new_client()
+    _POOL_STRIKES[0] = 0
+    STATS["clientResets"] = STATS.get("clientResets", 0) + 1
+    dbg("CLIENT-RESET", "%s（第 %d 次）" % (reason or "-", STATS["clientResets"]))
+    try:
+        asyncio.ensure_future(_close_later(old))
+    except BaseException:
+        pass
+    return True
 
 # ---------- 上游域名解析加固（绕过本地 TUN 代理的 fake-IP） ----------
 # 现象：本机开着 TUN 模式的代理（Clash 之类）时，学校域名会被解析成
@@ -236,7 +314,7 @@ def _pinned_getaddrinfo(host, port, *args, **kwargs):
 
 socket.getaddrinfo = _pinned_getaddrinfo
 
-VERSION = "2026-12-04.45"
+VERSION = "2026-12-18.54"
 DEBUG = os.environ.get("DEBUG", "1") == "1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_PATH = os.path.join(HERE, "debug.log")
@@ -246,7 +324,7 @@ STATE_FILE = os.path.join(HERE, "state.json")
 START_TS = time.time()
 LAST_ERROR = [""]
 STATS = {"requests": 0, "errors": 0, "emptyRetries": 0, "autoContinues": 0,
-         "upstreamActive": 0,
+         "upstreamActive": 0, "clientResets": 0,
          "lastSuccess": None, "startedAt": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 # 同时打上游的请求数上限：避免多会话并发把学校接口打到限流
@@ -424,6 +502,16 @@ def extract_images(msgs):
                     url = iu
                 if not url:
                     url = seg.get("url") or seg.get("image") or seg.get("data")
+                # Anthropic / Claude Code 风格：{"type":"image","source":{"type":"base64",
+                # "media_type":"image/png","data":"..."}}。以前这里直接把图丢了，
+                # 模型只看到文字，就会一本正经地瞎猜（2026-12-18 实测：答“白色”）。
+                src = seg.get("source")
+                if not url and isinstance(src, dict):
+                    if (src.get("type") or "base64") == "base64" and src.get("data"):
+                        url = "data:%s;base64,%s" % (
+                            src.get("media_type") or "image/png", src.get("data"))
+                    else:
+                        url = src.get("url") or src.get("data")
                 if isinstance(url, str) and url:
                     # 裸 base64（没有 data: 前缀）补成 DataURL
                     if not url.startswith("data:image") and not url.startswith("http"):
@@ -659,6 +747,8 @@ async def delete_chat_groups(group_ids):
                     ok += 1
                 _PENDING_GIDS.pop(g, None)
         dbg("WEBCHAT-CLEAN", f"deleted {ok}/{len(ids)}")
+        if ok < len(ids):
+            dbg("WEBCHAT-CLEAN-LOST", f"failed {len(ids) - ok} of {len(ids)}")
     except Exception as e:
         dbg("WEBCHAT-CLEAN-ERR", repr(e)[:160])
 
@@ -867,6 +957,10 @@ def build_payload(body: dict, messages: list, extra_prompt: str = "", budget: in
     if not isinstance(messages, (list, tuple)):
         messages = []
     messages, image_urls = extract_images(list(messages))
+    if image_urls:
+        # 客户端到底有没有把图发出来，只能看这一行；以前图片被静默丢掉时完全无迹可查。
+        dbg("IMAGES", "n=%d totalChars=%d" % (
+            len(image_urls), sum(len(u) for u in image_urls)))
     msgs = trim_messages(sanitize_messages(messages), budget)
     # 有些客户端把 system 放在顶层
     if body.get("system"):
@@ -914,14 +1008,16 @@ def build_payload(body: dict, messages: list, extra_prompt: str = "", budget: in
     }
 
 
-RETRY_HINTS = ("限流", "稍后再试", "rate limit", "too many requests", "429")
+RETRY_HINTS = ("限流", "稍后再试", "稍后重试", "服务暂时不可用",
+               "rate limit", "too many requests", "429")
 
 # 上游偶发的 5xx / 连接层故障：这类错误重发往往就好了，
 # 不该像权限错误那样立刻把失败甩给用户（否则界面就是一串“尝试 N - 重试”）。
 _TRANSIENT_ERR_HINTS = (
     "502", "503", "504", "500", "bad gateway", "gateway", "timeout", "timed out",
     "超时", "连接", "断开", "重置", "繁忙", "过载", "overload", "unavailable",
-    "internal", "服务不可用", "网络",
+    "internal", "服务不可用", "不可用", "稍后", "系统内部错误", "网络",
+    "not available", "system busy", "try again later",
 )
 
 
@@ -953,6 +1049,7 @@ CONT_REFILL = 6                      # 续跑额度耗尽后每次补回的数�
 # 空流/裸标签用尽额度后，不报错而是“减负重来”：砍掉远处历史、换新连接再打。
 # 这是对付“历史越重越容易返空”的主力手段，允许重复多轮。
 RECOVER_MAX = int(os.environ.get("RECOVER_MAX", "4"))
+TOOL_MAX_ROUNDS = int(os.environ.get("TOOL_MAX_ROUNDS", "40"))
 # 带工具的会话允许的总时长（秒）。超过它才报真错误，而不是中途让用户点继续。
 TOOLS_TOTAL_BUDGET = float(os.environ.get("TOOLS_TOTAL_BUDGET", "300"))
 
@@ -1295,12 +1392,25 @@ TRANSIENT_HINTS = ("connecterror", "connecttimeout", "readerror", "remoteprotoco
                    "系统繁忙", "服务繁忙", "稍后", "超时", "timeout", "busy", "temporarily")
 
 
+def _is_connect_level(err: str) -> bool:
+    """错误是不是“连接层坏了”（而不是上游回了错误内容）。
+
+    这类失败和 token、限流、模型都无关，只说明本进程到上游的连接/客户端不可用了，
+    换 client 就能恢复（现场：重启进程立刻好）。"""
+    low = (err or "").lower()
+    return any(h in low for h in (
+        "connecterror", "closedresourceerror", "connecttimeout",
+        "connection reset", "connection aborted", "connection refused",
+        "连接上游失败"))
+
+
 async def upstream_stream(payload: dict):
     """向上游发请求，逐条 yield 解析后的 JSON 对象（已过滤杂音行）。
 
     对「限流 / 429 / 5xx / 连接瞬断」自动退避重试，最多 3 次（超时最多 2 次）。
     只有在还没收到任何正文时才重试，避免把已输出的内容重复一遍。
     每条上游连接用完就显式关闭，防止长跑时连接池被泄漏的流占满。"""
+    pool_fixes = 0           # 本次请求最多自愈重建 2 次，别无限重建
     for attempt in range(1, 6):
         got_content = False
         err = None
@@ -1324,6 +1434,21 @@ async def upstream_stream(payload: dict):
                 if has_content(obj):
                     got_content = True
                 yield obj
+        except httpx.PoolTimeout as ex:
+            # 池子废了（拆开看 open 甚至可能是 0：取消请求时 httpcore 的并发名额被漏掉了）。
+            # 立刻换新 client 并原样重试这一次 —— 用户不该因为我们自己的池子问题看到报错。
+            dbg("UP-POOL-TIMEOUT", f"try={attempt} {pool_stats()}")
+            invalidate_upstream_pin()
+            _POOL_STRIKES[0] += 1
+            if pool_fixes < 2:
+                pool_fixes += 1
+                try:
+                    await reset_client("连接池耗尽")
+                except Exception:
+                    pass
+                attempt -= 1          # 这次重建不算请求次数，重建后重来
+                continue
+            err = f"上游超时（{type(ex).__name__}）"
         except (asyncio.TimeoutError, httpx.TimeoutException) as ex:
             dbg("UP-TIMEOUT", f"try={attempt} {type(ex).__name__}")
             err = f"上游超时（{type(ex).__name__}）"
@@ -1343,12 +1468,31 @@ async def upstream_stream(payload: dict):
                 pass
 
         if err is None:
+            _POOL_STRIKES[0] = 0     # 真跑通了，说明池子是好的，清掉失败计数
+            _CONNECT_FAILS[0] = 0
             return
         low = err.lower()
         # 连接层失败时清掉域名固定：可能是代理节点换了、真实 IP 变了，
         # 下一次重试会重新解析，而不是一直撞同一个连不通的地址。
         if "connecterror" in low or "connect" in low and "fail" in low:
             invalidate_upstream_pin()
+        # 连续两次连不上 = 进程里的 client 可能已经坏了（不是上游的问题）。
+        # 换 client 再重试，让这次请求自己恢复，不必等用户重启进程。
+        if _is_connect_level(err):
+            _CONNECT_FAILS[0] += 1
+        else:
+            _CONNECT_FAILS[0] = 0
+        if _CONNECT_FAILS[0] >= 2 and time.monotonic() - _CONNECT_RESET_TS[0] > CONNECT_RESET_GAP:
+            _CONNECT_FAILS[0] = 0
+            _CONNECT_RESET_TS[0] = time.monotonic()
+            dbg("UP-CONNECT-HEAL", f"try={attempt} {err[:120]}")
+            invalidate_upstream_pin()
+            try:
+                await reset_client("连续连接失败自愈")
+            except Exception:
+                pass
+            attempt -= 1          # 这次重建不算请求次数，重建后重来
+            continue
         is_auth = looks_auth_error(err)
         is_rate = any(h in low for h in RETRY_HINTS)
         is_timeout = "timeout" in low or "超时" in low
@@ -1397,13 +1541,40 @@ async def sse_data(resp):
             fields.append(line[5:].removeprefix(' '))
 
 
+async def _send_shielded(req):
+    """发请求这一步不能被取消打断。
+
+    先偷看首帧超时、或客户端提前断开时，任务会被取消。如果取消正好落在
+    “已拿到池子名额、连接还没建好”的瞬间，httpcore 的名额就永远还不回去：
+    攒够 40 次，池子看起来是空的（open=0）却每次都 PoolTimeout，只能重启进程。
+    所以这里把 send 放到独立任务里跑：外层被取消时，让它自己在后台把响应收完并关掉。
+    """
+    task = asyncio.ensure_future(client.send(req, stream=True))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        async def _drain(t):
+            try:
+                resp = await t
+                await resp.aclose()
+            except BaseException:
+                pass
+        asyncio.ensure_future(_drain(task))
+        raise
+
+
 async def _upstream_stream(payload: dict):
     # 只有真正发到学校上游的会话才需要清理；测试替身不会走到这里，
     # 这样单元测试不会误删或去打真实接口。
     _group = payload.get("chatGroupId")
     if _group:
         _remember_gid(_group)
-    async with client.stream("POST", CHAT_URL, json=payload, headers=headers()) as resp:
+    # 不用 `async with client.stream(...)`：请求被取消时（客户端断开、先偷看超时），
+    # 退出块里的 aclose 自身也可能被取消，连接就永远还不回池子。泄漏几十条之后池子占满，
+    # 所有会话都会卡在“等一个不回来的连接”上，而 /health 仍然回 up。这里用 shield 兜住关闭。
+    req = client.build_request("POST", CHAT_URL, json=payload, headers=headers())
+    resp = await _send_shielded(req)
+    try:
         if resp.status_code != 200:
             text = (await resp.aread()).decode("utf-8", "ignore")
             dbg("UP-STATUS", f"{resp.status_code} {text[:800]}")
@@ -1462,6 +1633,12 @@ async def _upstream_stream(payload: dict):
             yield {"__truncated__": True}
         else:
             yield {"__done__": True}
+    finally:
+        # shield：即使本任务已经被取消，关闭连接这个动作也要跑完，否则连接泄漏。
+        try:
+            await asyncio.shield(resp.aclose())
+        except BaseException:
+            pass
 
 
 # ---------------------------------------------------------------- 工具调用模拟
@@ -1744,6 +1921,16 @@ NOT_DONE_HINTS = (
     "未改", "没改", "未解决", "没解决", "未修", "没修",
 )
 
+# 【永不静默停住】兜底用：句中任意位置出现动作意图即可命中。
+# 与上面几个 ^/句首锚定的正则不同，这里只要句子里出现过动作动词就算 ——
+# 「我已经加了 wire()……现在重写这几道题，优先让相邻元件之间走导线」这种
+# 前面像完成、结尾又不像动作词开头的句子，就是靠它兜住的。
+_ACTION_ANYWHERE_RE = re.compile(
+    r"(重写|重排|重做|重画|重连|重生成|重跑|重测|重新|改用|换用|改为|接着|继续|着手|准备"
+    r"|接下来|下一步|马上|立刻|稍后|待会|随后|然后|我先|让我|我来|我将|我要|我会|我这就"
+    r"|现在(?:去|来|开始|就|先|再|要|将|把|重|改|修|查|看|读|写|跑|测|试)|开始"
+    r"|rewrite|rewrite|refactor|next,? i|let me|i'?ll|i will)")
+
 # 整段只有标点/空白（实测出现过模型只回一个「.」），明显是抽风，不是答复
 _DEGEN_RE = re.compile(r"[\s\.。…·,，、!！?？\-—*#~`'\"“”‘’()（）\[\]【】]+")
 
@@ -1834,6 +2021,50 @@ _IDENTITY_RE = re.compile(
 _DELIVERED_HINT = re.compile(
     r"(已完成|已经完成|已经|完成|搞定|已修|已改|已保存|已提交|已推送|已部署|结论|总结|综上"
     r"|测试通过|全部通过|全绿|通过|结果如下|如下|见下|版本|好了|创建|写入)")
+
+# 【永不静默停住】优先级最高的一组规则：只要命中，就一定判“没干完”，
+# 不再被上面的 _DELIVERED_HINT（含“已经/完成”这类宽词）救回去。
+# 背景：模型爱写「我已经加了 wire()……现在重写这几道题」——前面像完成，
+# 结尾才是真正的动作，旧规则先被“已经/完成”命中、直接 return False，于是停住。
+#
+# A) 「现在/接下来 + 动作动词」出现：这是在说要动手，不是结果。
+_ACT_NOW_RE = re.compile(
+    r"(现在(?:去|来|就|开始|要|将|先|再|重|改|修|写|画|跑|测|试|生成|创建|执行|处理|把|让)"
+    r"|接下来(?:我|要|会|就|去|来)?(?:重|改|修|写|画|跑|测|试|生成|创建|执行|处理|把|让|确认|检查|查看)"
+    r"|下一步(?:我)?(?:要|会|就|去|来|重|改|修|写|画|跑|测|试|生成|执行|处理)"
+    r"|然后(?:我)?(?:就)?(?:重|改|修|写|画|跑|测|试|生成|创建|执行|处理|把|让)"
+    r"|(?:重写|重排|重做|重画|重连|重生成|重跑|重测|重算|重建)(?:这|那|一下|整个|全部)?)")
+
+# B) 只描述了“我做了什么准备”，没有任何交付物（路径、代码块、结果数字）。
+_PREP_ONLY_RE = re.compile(
+    r"(我已经|我已|刚才(?:我)?已|先把|先给|已经给|已经加|已经改|加了|加好了|改好了)"
+    r"[^。！!？?\n]{0,40}?(?:方法|函数|接口|参数|变量|类|模块|配置|选项|字段|逻辑|结构)")
+
+
+def _has_deliverable_evidence(text: str) -> bool:
+    """有没有“真实交付证据”——只有这些才配把一条回复判成最终结论。
+
+    刻意把“我已经/完成/通过”这类嘴上说说的词排除在外：它们太容易被计划句
+    顺带带上，正是旧规则被救回去、导致停住的根源。
+    认可的硬证据：
+      - 成功/通过 + 具体数量（5/5 通过、6 个测试全过）
+      - 明确的文件路径或写入动作
+      - 代码块
+      - 明确的“结果/结论”标题 + 后续列表
+    """
+    t = text or ""
+    if "```" in t:
+        return True
+    if re.search(r"\d+\s*/\s*\d+", t) and re.search(r"(通过|pass|成功|全绿|ok)", t, re.I):
+        return True
+    if re.search(r"(已保存|保存到|写入到|写到|输出到|生成到|导出到)[^。！!？?\n]{0,80}"
+                 r"(?:[A-Za-z]:\\|/|\.(?:py|circ|json|md|txt|log|csv|html|js|ts))", t):
+        return True
+    if re.search(r"[A-Za-z]:\\[^\s。！!？?]{2,}", t):
+        return True
+    if re.search(r"(结果如下|结论如下|最终结果|总结如下)\s*[:：]?\s*\n", t):
+        return True
+    return False
 # 结尾这些符号 = 正常收句
 _COMPLETE_TAIL = "。！？.!?）)】]》”’\"'`"
 
@@ -1864,6 +2095,18 @@ def looks_unfinished(text: str, after_tool: bool = False, last_user: str = "",
     t = (text or "").strip()
     if not t:
         return True
+    # 【最高优先级】只要没调工具、又没有任何硬交付证据，
+    # 一旦出现“现在+动作 / 重写 / 接下来改 / 我已经加了xx方法”这类句子，
+    # 立刻判没干完 —— 必须排在所有返回 False 的规则之前，
+    # 否则会被“已经/完成”这类宽词、被短结果规则先放行（就是之前一直停的原因）。
+    if allow_short and not _has_deliverable_evidence(t):
+        if _ACT_NOW_RE.search(t) or _PREP_ONLY_RE.search(t):
+            return True
+        # 句子里带着“接下来要做”的动作意图，且结尾不是正常收句（“结果是 42”这类
+        # 短结论通常以句号收尾，不能被误伤）。不含硬交付证据时，一律判没干完。
+        if _ACTION_ANYWHERE_RE.search(t) and not re.search(
+                r"(?:结果|答案|结论|值|返回)\s*(?:是|为)\s*[^。！!？?\n]{1,40}[。！!？?]?\s*$", t):
+            return True
     if looks_like_plan(t, after_tool=after_tool, last_user=last_user):
         return True
     # 结构上没说完
@@ -1909,6 +2152,25 @@ def looks_unfinished(text: str, after_tool: bool = False, last_user: str = "",
             r"|我先|让我|我来|我将|我要|我会|我这就|重写|重做|再看|再试)", t) \
             and not _DELIVERED_HINT.search(t):
         return True
+
+    # 【永不静默停住】最后一道护栏。工具请求里，只要模型这一轮没有发出任何工具调用
+    # （走到这里就说明 calls 为空），而它写的正文又不像一条能收尾的最终答案，
+    # 就一律判为“还没干完”，自动续跑 —— 绝不把半截计划交给客户端让它当场停住。
+    # 背景：实测“我已经给生成器加了 wire() 方法……现在重写这几道题，优先让相邻元件
+    # 之间走导线。”这种句式，前面像“已完成”、结尾又不像动作词，前几条规则全部漏判，
+    # 于是客户端停住。这里用“没调工具 + 没给出可信结论”兜底，宁可多续一轮。
+    if allow_short:
+        if _has_substantial_body(t):
+            return False
+        # 有明确“交付/收尾”信号，而且正文够短（说明它真在交代结论而非复述计划）
+        if _DELIVERED_HINT.search(t) and len(t) >= 30:
+            return False
+        # 判断是不是“只在讲要做什么/做了什么准备”：句中出现任何动作意图
+        if _ACTION_ANYWHERE_RE.search(t):
+            return True
+        # 极短又没有任何交付内容：几乎必然是过渡句
+        if len(t) <= 120:
+            return True
 
     return False
 
@@ -2810,7 +3072,7 @@ def parse_tool_calls(text: str, allowed=None):
             obj = _json_lenient(stripped.strip("`").replace("json\n", "", 1))
         except Exception:
             obj, _ = _json_after(stripped, 0)
-        call = _norm_call(obj, allowed)
+        call = _norm_call(obj, allowed, infer=True)
         if call:
             return [call]
 
@@ -2853,6 +3115,22 @@ async def admin_shutdown(request: Request):
     return {"ok": True, "inFlight": STATS["upstreamActive"]}
 
 
+@app.post("/admin/reset")
+async def admin_reset(request: Request):
+    """重建上游连接池（不重启进程、不断开客户端）。
+
+    现场故障：连接泄漏把池子占满，所有会话都卡住，但 /health 仍是 up，
+    托盘也不会重启。有入口之后托盘/脚本可以直接治好，不用杀掉进程。
+    """
+    if not auth_ok(request):
+        return unauthorized()
+    before = pool_stats()
+    await reset_client("admin 手动重建")
+    invalidate_upstream_pin()
+    return {"ok": True, "before": before, "after": pool_stats(),
+            "clientResets": STATS.get("clientResets", 0)}
+
+
 @app.get("/health")
 async def health(request: Request):
     # /health 里有账号名、到期时间、托盘状态，不能对局域网裸奔
@@ -2875,6 +3153,7 @@ async def health(request: Request):
         "tokenFileMtime": last_refresh,
         "lastError": LAST_ERROR[0][:300] or None,
         "stats": STATS,
+        "pool": pool_stats(),
         "models": list(MODELS),
     }
     try:
@@ -3064,9 +3343,21 @@ async def _chat_impl(request: Request):
         empty_t0 = time.monotonic()
         while True:
             rounds += 1
-            if rounds > 24:
-                # 理论上到不了；真到了也必须给出可见结果，不能空转后静默返回。
-                return err_response("代理内部循环次数超限，已中止以免卡住。请把这条消息反馈给维护者。")
+            if rounds > TOOL_MAX_ROUNDS:
+                # 内部循环保护：到顶时不再用一句“请联系维护者”把活儿掐死 ——
+                # 先剥掉工具让模型基于现有进展写最终答复；实在拿不到就明确告诉用户
+                # 是内部重试过多、新开会话通常可继续，而不是丢一个不可操作的报错。
+                dbg("TOOLS-ROUND-LIMIT", f"rounds={rounds} slim")
+                slim = _slim_context(convo)
+                slim = slim + [{"role": "user", "content": CONTINUE_PROMPT}]
+                fb = await recover_answer({"model": model_name}, slim)
+                if fb and not is_degenerate(fb) and not is_self_denial(fb):
+                    text, calls = fb, []
+                    break
+                LAST_ERROR[0] = "内部重试轮数达到上限"
+                return err_response(
+                    f"这一轮内部重试已达上限（{rounds - 1} 轮），可能是上下文过长或上游反复空回。"
+                    "已停止以免一直空转。通常新开会话即可继续；若反复出现，把这条错误发给维护者。")
             text, err, truncated = "", "", False
             up = upstream_stream(payload)
             try:
@@ -3120,7 +3411,11 @@ async def _chat_impl(request: Request):
                             break
                         dbg("TOOLS-ERR-GIVEUP", f"tries={empty_used} err={err[:160]}")
                         LAST_ERROR[0] = err
-                        return err_response(err)
+                        # 上游整体不可用时，把“这不是你的问题、等一会儿再发”说清楚，
+                        # 而不是把一句生硬的上游原文丢给用户。
+                        return err_response(
+                            f"学校上游持续不可用（{err[:80]}），代理已自动重试 {empty_used} 次仍未恢复。"
+                            "这不是你的操作或会话的问题，等 1~2 分钟再发一次通常就好。")
                     wait = empty_backoff(empty_used)
                     if wait:
                         dbg("TOOLS-EMPTY-BACKOFF", f"wait={wait:.1f}s")
@@ -3481,6 +3776,11 @@ async def _chat_impl(request: Request):
                     await up.aclose()   # 不关会一直占着上游并发名额和连接
                 except Exception:
                     pass
+                if looks_transient_error(early) and not looks_auth_error(early) \
+                        and not any(k in early for k in QUOTA_KEYS):
+                    return err_response(
+                        f"学校上游暂时不可用（{early[:80]}），代理已自动重试过。"
+                        "稍等 1~2 分钟再发一次通常就好。")
                 return err_response(early)
             if done and not any(has_content(c) for c in chunks):
                 STATS["emptyRetries"] += 1
@@ -3502,6 +3802,11 @@ async def _chat_impl(request: Request):
                 payload = retry_payload(body, messages, summary_note, attempts)
                 continue
             break
+
+        # 无工具对话也算成功：否则 /health 的 lastSuccess 永远为空，
+        # 出事时没法区分“从来没通过”和“以前通过、现在全挂”。
+        if any(has_content(c) for c in chunks):
+            STATS["lastSuccess"] = time.strftime("%Y-%m-%d %H:%M:%S")
 
         def _delta_of(obj):
             try:
@@ -3691,8 +3996,13 @@ async def _chat_impl(request: Request):
         try:
             async for obj in up:
                 if "__error__" in obj:
-                    LAST_ERROR[0] = obj["__error__"]
-                    return err_response(obj["__error__"])
+                    _e = obj["__error__"]
+                    LAST_ERROR[0] = _e
+                    if looks_transient_error(_e) and not looks_auth_error(_e) \
+                            and not any(k in _e for k in QUOTA_KEYS):
+                        return err_response(
+                            f"学校上游暂时不可用（{_e[:80]}），稍等 1~2 分钟再发一次通常就好。")
+                    return err_response(_e)
                 if "__truncated__" in obj:
                     truncated = True
                     break
@@ -3783,12 +4093,32 @@ def _flatten_responses_input(inp):
             parts = []
             for seg in content:
                 if isinstance(seg, str):
-                    parts.append(seg)
+                    parts.append({"type": "text", "text": seg})
                 elif isinstance(seg, dict):
+                    typ = seg.get("type")
+                    if typ in ("input_image", "image_url", "image"):
+                        # responses 的 input_image 段：转成 chat 的 image_url 结构，
+                        # 后面 extract_images() 会把图片抽到上游的 imageUrls 字段。
+                        url = None
+                        iu = seg.get("image_url")
+                        if isinstance(iu, dict):
+                            url = iu.get("url")
+                        elif isinstance(iu, str):
+                            url = iu
+                        if not url:
+                            url = seg.get("url") or seg.get("image") or seg.get("data")
+                        if isinstance(url, str) and url:
+                            parts.append({"type": "image_url",
+                                          "image_url": {"url": url}})
+                        continue
                     txt = seg.get("text") or seg.get("input_text") or seg.get("output_text")
                     if txt:
-                        parts.append(txt)
-            content = "".join(parts)
+                        parts.append({"type": "text", "text": txt})
+            if any(isinstance(p, dict) and p.get("type") == "image_url" for p in parts):
+                content = parts
+            else:
+                content = "".join(p.get("text", "") if isinstance(p, dict) else str(p)
+                                  for p in parts)
         msgs.append({"role": role, "content": content if content is not None else ""})
     return msgs
 

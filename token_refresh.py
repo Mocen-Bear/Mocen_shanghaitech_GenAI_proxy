@@ -17,6 +17,7 @@ import httpx
 from playwright.sync_api import sync_playwright
 
 import tokenutil
+import browser_launch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -101,7 +102,8 @@ def verify(tok, tries=3):
     for i in range(tries):
         try:
             r = httpx.get(VERIFY_URL, headers={"x-access-token": tok,
-                                              "User-Agent": "Mozilla/5.0"}, timeout=20)
+                                              "User-Agent": "Mozilla/5.0"}, timeout=20,
+                          trust_env=False)
             body = (r.text or "").replace(" ", "")
             if r.status_code == 200 and '"success":true' in body:
                 return True
@@ -210,7 +212,8 @@ def sso_alive(timeout=15, tries=2):
     for attempt in range(tries):
         try:
             r = httpx.get(IDS_AUTHORIZE, cookies=ck, follow_redirects=False,
-                          timeout=timeout, headers={"User-Agent": "Mozilla/5.0"})
+                          timeout=timeout, headers={"User-Agent": "Mozilla/5.0"},
+                          trust_env=False)
         except Exception as e:
             log("会话检查失败（网络）：%s" % type(e).__name__)
             if attempt + 1 < tries:
@@ -319,7 +322,14 @@ def _try_auto_relogin(ctx, page):
         return ""
     if res.get("ok"):
         log("自动重登成功")
-        return res["token"]
+        # auto_login 返回的是 localStorage 里的原样文本，形如 {"value":"eyJ..."}；
+        # 不过一遍 parse() 就当成 token 去 verify，接口会回“Token失效”，
+        # 续期于是永远判失败（2026-12-18 21:49 现场，连 19:35 那次也是这么卡住的）。
+        tok = parse(res.get("token") or "")
+        if tok:
+            return tok
+        log("自动重登拿到了结果，但不是有效 token（%r）" % (res.get("token") or "")[:60])
+        return ""
     log("自动重登失败：%s" % res.get("reason"))
     return ""
 
@@ -349,7 +359,8 @@ def _open_context(browser):
 
 def _refresh_locked(check_only=False, timeout=45):
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--no-proxy-server"])
+        browser, bname = browser_launch.launch(p, headless=True)
+        log("浏览器：%s" % bname)
         ctx = _open_context(browser)
         page = ctx.new_page()
         try:

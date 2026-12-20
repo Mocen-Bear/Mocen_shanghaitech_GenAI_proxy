@@ -21,6 +21,7 @@ from playwright.sync_api import sync_playwright
 
 import secretstore
 import tokenutil
+import browser_launch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CRED_PATH = os.environ.get("GENAI_CRED_FILE") or os.path.join(HERE, "credentials.dat")
@@ -236,7 +237,7 @@ def main(argv=None):
     creds = load_credentials()
     print("将用账号 %s 自动登录（密码不会显示）" % creds.get("username"))
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless, args=["--no-proxy-server"])
+        browser, _ = browser_launch.launch(p, headless=headless)
         ctx = browser.new_context()
         try:
             res = sso_login(ctx, timeout=90, log=lambda m: print("  " + m))

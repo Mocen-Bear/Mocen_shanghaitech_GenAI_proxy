@@ -13,6 +13,7 @@ import time
 from playwright.sync_api import sync_playwright
 
 import tokenutil
+import browser_launch
 
 LOGIN_URL = "https://genai.shanghaitech.edu.cn/user/login"
 STATE = os.environ.get("GENAI_STATE_FILE") or os.path.join(
@@ -97,7 +98,7 @@ def _try_auto_login(p):
     print("检测到已保存的账号 %s，先尝试自动登录…" % creds.get("username"))
     browser = None
     try:
-        browser = p.chromium.launch(headless=True, args=["--no-proxy-server"])
+        browser, _ = browser_launch.launch(p, headless=True)
         ctx = browser.new_context()
         try:
             res = auto_login.sso_login(ctx, timeout=90, log=lambda m: print("  " + m))
@@ -150,8 +151,8 @@ def main():
 
         print("\n改为手动登录：请在打开的浏览器窗口里完成登录（学校 SSO）。")
         print("登录成功后这个窗口会自动关闭，不需要你手动关。")
-        browser = p.chromium.launch(headless=False,
-                                    args=["--start-maximized", "--no-proxy-server"])
+        browser, _ = browser_launch.launch(p, headless=False,
+                                           args=["--start-maximized"])
         # 带上已有的登录态：如果 SSO 会话还在，打开后可能直接就是登录状态
         ctx = browser.new_context(no_viewport=True,
                                   **({"storage_state": STATE} if os.path.exists(STATE) else {}))
